@@ -1298,7 +1298,7 @@ impl CacheBucket {
             Self::FlatIndex => "flat-index-v7",
             Self::Git => "git-v2",
             Self::Interpreter => "interpreter-v6",
-            Self::Simple => "simple-v28",
+            Self::Simple => "simple-v29",
             Self::Wheels => "wheels-v8",
             // Note that when bumping this, you'll also need to bump
             // `ARCHIVE_VERSION` in `crates/uv-cache/src/lib.rs`.

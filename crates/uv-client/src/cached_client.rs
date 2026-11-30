@@ -53,6 +53,12 @@ pub(crate) trait Cacheable: Sized {
     fn into_target(self) -> Self::Target;
 }
 
+/// The result of parsing a response that may have the same body as the cached response.
+pub(crate) enum ParsedResponse<Payload> {
+    New(Payload),
+    Unchanged(DataWithCachePolicy),
+}
+
 /// A wrapper type that makes anything with Serde support automatically
 /// implement `Cacheable`.
 #[derive(Debug, Deserialize, Serialize)]
@@ -245,12 +251,16 @@ impl CachedClient {
     async fn get_cacheable<
         Payload: Cacheable + 'static,
         CallBackError: std::error::Error + 'static,
-        Callback: AsyncFnOnce(Response) -> Result<Payload, CallBackError>,
+        Callback: AsyncFnOnce(
+            Response,
+            Option<DataWithCachePolicy>,
+        ) -> Result<ParsedResponse<Payload>, CallBackError>,
     >(
         &self,
         req: Request,
         cache_entry: &CacheEntry,
         cache_control: CacheControl,
+        compare_body: bool,
         response_callback: Callback,
     ) -> Result<Payload::Target, CachedClientError<CallBackError>> {
         let start = Instant::now();
@@ -287,6 +297,7 @@ impl CachedClient {
                     cache_policy,
                     start,
                     response,
+                    None,
                     response_callback,
                 )
                 .await;
@@ -324,6 +335,7 @@ impl CachedClient {
                     cache_control.clone(),
                     cached,
                     *new_cache_policy_builder,
+                    compare_body,
                 )
                 .boxed_local()
                 .await?
@@ -338,49 +350,34 @@ impl CachedClient {
                 CachedResponse::ModifiedOrNew {
                     response,
                     cache_policy,
+                    previous: None,
                 }
             }
         };
         match cached_response {
             CachedResponse::NotModified { cached, new_policy } => {
-                let refresh_cache =
-                    info_span!("refresh_cache", file = %cache_entry.path().display());
-                async {
-                    let path = cache_entry.path().to_path_buf();
-                    let span = Span::current();
-                    let payload = tokio::task::spawn_blocking(move || {
-                        span.in_scope(|| {
-                            cached.refresh_policy(&path, &new_policy)?;
-                            // Keep decoding errors separate so a corrupt payload can be refetched.
-                            Ok::<_, Error>(Payload::from_aligned_bytes(cached.into_data()))
-                        })
-                    })
-                    .await
-                    .expect("cache refresh task panicked")?;
-                    match payload {
-                        Ok(payload) => Ok(payload),
-                        Err(err) => {
-                            warn!(
-                                "Broken fresh cache entry after revalidation \
+                match Self::reuse_response::<Payload>(cache_entry, cached, new_policy).await? {
+                    Ok(payload) => Ok(payload),
+                    Err(err) => {
+                        warn!(
+                            "Broken fresh cache entry after revalidation \
                                  (for payload) at `{}`, removing: {err}",
-                                cache_entry.path().display()
-                            );
-                            self.resend_and_heal_cache(
-                                fresh_req,
-                                cache_entry,
-                                cache_control.clone(),
-                                response_callback,
-                            )
-                            .await
-                        }
+                            cache_entry.path().display()
+                        );
+                        self.resend_and_heal_cache(
+                            fresh_req,
+                            cache_entry,
+                            cache_control.clone(),
+                            response_callback,
+                        )
+                        .await
                     }
                 }
-                .instrument(refresh_cache)
-                .await
             }
             CachedResponse::ModifiedOrNew {
                 response,
                 cache_policy,
+                previous,
             } => {
                 // If we got a modified response, but it's a 304, then a validator failed (e.g., the
                 // ETag didn't match). We need to make a fresh request.
@@ -402,12 +399,31 @@ impl CachedClient {
                         cache_policy,
                         start,
                         response,
+                        previous,
                         response_callback,
                     )
                     .await
                 }
             }
         }
+    }
+
+    async fn reuse_response<Payload: Cacheable>(
+        cache_entry: &CacheEntry,
+        cached: DataWithCachePolicy,
+        new_policy: Box<CachePolicy>,
+    ) -> Result<Result<Payload::Target, Error>, Error> {
+        let span = info_span!("refresh_cache", file = %cache_entry.path().display());
+        let path = cache_entry.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| {
+                cached.refresh_policy(&path, &new_policy)?;
+                // A caller with only a 304 can refetch if decoding fails.
+                Ok(Payload::from_aligned_bytes(cached.into_data()))
+            })
+        })
+        .await
+        .expect("cache refresh task panicked")
     }
 
     /// Make a request without checking whether the cache is fresh.
@@ -426,10 +442,17 @@ impl CachedClient {
         let (response, cache_policy) = self.fresh_request(req, cache_control).await?;
 
         let payload = self
-            .run_response_callback(cache_entry, cache_policy, start, response, async |resp| {
-                let payload = response_callback(resp).await?;
-                Ok(SerdeCacheable { inner: payload })
-            })
+            .run_response_callback(
+                cache_entry,
+                cache_policy,
+                start,
+                response,
+                None,
+                async |resp, _| {
+                    let payload = response_callback(resp).await?;
+                    Ok(ParsedResponse::New(SerdeCacheable { inner: payload }))
+                },
+            )
             .await?;
 
         Ok(payload)
@@ -438,7 +461,10 @@ impl CachedClient {
     async fn resend_and_heal_cache<
         Payload: Cacheable,
         CallBackError: std::error::Error + 'static,
-        Callback: AsyncFnOnce(Response) -> Result<Payload, CallBackError>,
+        Callback: AsyncFnOnce(
+            Response,
+            Option<DataWithCachePolicy>,
+        ) -> Result<ParsedResponse<Payload>, CallBackError>,
     >(
         &self,
         req: Request,
@@ -454,6 +480,7 @@ impl CachedClient {
             cache_policy,
             start,
             response,
+            None,
             response_callback,
         )
         .await
@@ -462,17 +489,21 @@ impl CachedClient {
     async fn run_response_callback<
         Payload: Cacheable,
         CallBackError: std::error::Error + 'static,
-        Callback: AsyncFnOnce(Response) -> Result<Payload, CallBackError>,
+        Callback: AsyncFnOnce(
+            Response,
+            Option<DataWithCachePolicy>,
+        ) -> Result<ParsedResponse<Payload>, CallBackError>,
     >(
         &self,
         cache_entry: &CacheEntry,
         cache_policy: Option<Box<CachePolicy>>,
         start: Instant,
         response: Response,
+        previous: Option<DataWithCachePolicy>,
         response_callback: Callback,
     ) -> Result<Payload::Target, CachedClientError<CallBackError>> {
         let new_cache = info_span!("new_cache", file = %cache_entry.path().display());
-        let data = response_callback(response)
+        let parsed = response_callback(response, previous)
             .boxed_local()
             .await
             .map_err(|err| CachedClientError::Callback {
@@ -482,6 +513,17 @@ impl CachedClient {
                 err,
                 duration: start.elapsed(),
             })?;
+        let data = match parsed {
+            ParsedResponse::New(data) => data,
+            ParsedResponse::Unchanged(cached) => {
+                let Some(cache_policy) = cache_policy else {
+                    return Ok(Payload::from_aligned_bytes(cached.into_data())?);
+                };
+                return Ok(
+                    Self::reuse_response::<Payload>(cache_entry, cached, cache_policy).await??,
+                );
+            }
+        };
         let Some(cache_policy) = cache_policy else {
             return Ok(data.into_target());
         };
@@ -607,6 +649,7 @@ impl CachedClient {
         cache_control: CacheControl,
         cached: DataWithCachePolicy,
         new_cache_policy_builder: CachePolicyBuilder,
+        compare_body: bool,
     ) -> Result<CachedResponse, Error> {
         let url = SafeUrl::from_url(req.url().clone());
         debug!("Sending revalidation request for: {url}");
@@ -660,12 +703,14 @@ impl CachedClient {
             }
             AfterResponse::Modified(new_policy) => {
                 debug!("Found modified response for: {url}");
+                let storable = new_policy.to_archived().is_storable();
                 Ok(CachedResponse::ModifiedOrNew {
+                    previous: (compare_body
+                        && storable
+                        && response.status() == http::StatusCode::OK)
+                        .then_some(cached),
                     response,
-                    cache_policy: new_policy
-                        .to_archived()
-                        .is_storable()
-                        .then(|| Box::new(new_policy)),
+                    cache_policy: storable.then(|| Box::new(new_policy)),
                 })
             }
         }
@@ -765,6 +810,37 @@ impl CachedClient {
         cache_control: CacheControl,
         response_callback: Callback,
     ) -> Result<Payload::Target, CachedClientError<CallBackError>> {
+        self.get_cacheable_with_revalidation(
+            req,
+            cache_entry,
+            cache_control,
+            false,
+            async |response, retry_state, _| {
+                response_callback(response, retry_state)
+                    .await
+                    .map(ParsedResponse::New)
+            },
+        )
+        .await
+    }
+
+    /// Let a parser reuse a cached payload after verifying the body of a successful response.
+    pub(crate) async fn get_cacheable_with_revalidation<
+        Payload: Cacheable + 'static,
+        CallBackError: std::error::Error + 'static,
+        Callback: AsyncFn(
+            Response,
+            &mut RetryState,
+            Option<DataWithCachePolicy>,
+        ) -> Result<ParsedResponse<Payload>, CallBackError>,
+    >(
+        &self,
+        req: Request,
+        cache_entry: &CacheEntry,
+        cache_control: CacheControl,
+        compare_body: bool,
+        response_callback: Callback,
+    ) -> Result<Payload::Target, CachedClientError<CallBackError>> {
         let mut retry_state = RetryState::start(self.uncached().retry_policy(), req.url().clone());
         loop {
             let fresh_req = req.try_clone().expect("HTTP request must be cloneable");
@@ -773,9 +849,12 @@ impl CachedClient {
                     fresh_req,
                     cache_entry,
                     cache_control.clone(),
-                    async |response| {
+                    compare_body,
+                    async |response, previous| {
                         retry_state
-                            .handle_response(response, &response_callback)
+                            .handle_response(response, async |response, retry_state| {
+                                response_callback(response, retry_state, previous).await
+                            })
                             .await
                     },
                 )
@@ -877,6 +956,8 @@ enum CachedResponse {
         ///
         /// Box the policy to reduce the enum's stack size.
         cache_policy: Option<Box<CachePolicy>>,
+        /// A validated cache envelope whose payload may match the new response.
+        previous: Option<DataWithCachePolicy>,
     },
 }
 
@@ -1053,6 +1134,10 @@ impl DataWithCachePolicy {
     }
 
     /// Return the payload in the original allocation, discarding the policy and its padding.
+    pub(crate) fn data(&self) -> &[u8] {
+        &self.bytes[..self.data_len]
+    }
+
     pub fn into_data(mut self) -> AlignedVec {
         self.bytes.resize(self.data_len, 0);
         self.bytes
