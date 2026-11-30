@@ -2236,7 +2236,7 @@ mod tests {
         let cache = Cache::temp()?;
         let client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache).build()?;
         let base = SmallString::from(format!("{}/", server.uri()));
-        let index = IndexUrl::from_str(&format!("{}simple/", base))?;
+        let index = IndexUrl::from_str(&format!("{base}simple/"))?;
         let linux_filename = "example-1.0-cp312-cp312-manylinux_2_28_x86_64.whl";
         let windows_filename = "example-1.0-cp312-cp312-win_amd64.whl";
         let digest = "d7e80efb1f8ac03853ceeae46ac39510a7e8f53d885a576d41f37f9ac878bb70";
