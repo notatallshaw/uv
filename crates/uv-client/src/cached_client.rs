@@ -1008,7 +1008,7 @@ impl DataWithCachePolicy {
     }
 
     /// Serialize a new response with a unique entry ID for atomic publication.
-    fn serialize(policy: &CachePolicy, data: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn serialize(policy: &CachePolicy, data: &[u8]) -> Result<Vec<u8>, Error> {
         let entry_id = *Id::secure()
             .as_bytes()
             .as_array::<16>()
@@ -1067,6 +1067,13 @@ impl DataWithCachePolicy {
         unsafe {
             rkyv::access_unchecked::<ArchivedCachePolicy>(&self.bytes[self.policy_start..])
         }
+    }
+
+    /// Return a fresh payload whose caller will verify its content identity.
+    pub(crate) fn verified_body(&self, request: &Request) -> Option<&[u8]> {
+        self.cache_policy()
+            .allows_verified_reuse(request)
+            .then(|| &self.bytes[..self.data_len])
     }
 
     /// Return the zero padding needed to align the entry ID and policy to the buffer.

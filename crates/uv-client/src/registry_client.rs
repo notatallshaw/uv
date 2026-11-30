@@ -29,6 +29,7 @@ use uv_distribution_types::{
     IndexStatusCodeStrategy, IndexUrl, Name, RegistryBuiltWheel, VariantsJsonContent, VerbatimFile,
 };
 use uv_extract::hash::Hasher;
+use uv_fs::write_atomic;
 use uv_git::{GIT_LFS, GitError, GitHttpSettings, GitResolver, Reporter};
 use uv_metadata::{WheelMetadata, read_archive_metadata, read_metadata_async_stream};
 use uv_normalize::PackageName;
@@ -45,9 +46,10 @@ use uv_warnings::warn_user_once;
 
 use self::registry_wheel_request::RegistryWheelRequest;
 use crate::base_client::{BaseClientBuilder, ClientBuildError, ExtraMiddleware, RedirectPolicy};
-use crate::cached_client::CacheControl;
+use crate::cached_client::{CacheControl, DataWithCachePolicy};
 use crate::flat_index::FlatIndexEntry;
 use crate::html::SimpleDetailHTML;
+use crate::httpcache::CachePolicyBuilder;
 use crate::remote_metadata::wheel_metadata_from_remote_zip;
 use crate::rkyvutil::OwnedArchive;
 use crate::{
@@ -1218,6 +1220,40 @@ impl RegistryClient {
                 &filename.name,
                 Some(&wheel.index),
             )?;
+            let shared_entry = if matches!(cache_control, CacheControl::None)
+                && !self.cache.must_revalidate_package(&filename.name)
+            {
+                hashes.iter().find_map(|hash| {
+                    if let HashDigest::Sha256(digest) = hash {
+                        Some(
+                            cache_entry.with_file(format!("metadata-{}.response", digest.as_str())),
+                        )
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            let req = self
+                .uncached_client(&url)
+                .get(url.clone())
+                .build()
+                .map_err(|err| {
+                    ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
+                })?;
+            if let Some(shared) = &shared_entry
+                && !cache_entry.path().is_file()
+                && let Ok(data) = fs_err::tokio::read(shared.path()).await
+                && let Ok(cached) = DataWithCachePolicy::from_reader(data.as_slice())
+                && let Some(bytes) = cached.verified_body(&req)
+                && verify_metadata_hashes(&url, bytes, hashes).is_ok()
+                && let Ok(metadata) = ResolutionMetadata::parse_metadata(bytes)
+            {
+                trace!("Reusing verified metadata for {filename}");
+                return Ok(metadata);
+            }
 
             // Acquire an advisory lock, to guard against concurrent writes.
             #[cfg(windows)]
@@ -1226,7 +1262,15 @@ impl RegistryClient {
                 lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
             };
 
+            let original_request = shared_entry.as_ref().and_then(|_| req.try_clone());
             let response_callback = async |response: Response, _: &mut RetryState| {
+                let policy = original_request.as_ref().and_then(|request| {
+                    let policy = CachePolicyBuilder::new(request).build(&response);
+                    policy
+                        .to_archived()
+                        .allows_verified_reuse(request)
+                        .then_some(policy)
+                });
                 let bytes = response.bytes().await.map_err(|err| {
                     ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
                 })?;
@@ -1234,7 +1278,7 @@ impl RegistryClient {
                 // Verify the downloaded bytes before parsing or caching the metadata.
                 verify_metadata_hashes(&url, &bytes, hashes)?;
 
-                info_span!("parse_metadata21")
+                let metadata = info_span!("parse_metadata21")
                     .in_scope(|| ResolutionMetadata::parse_metadata(bytes.as_ref()))
                     .map_err(|err| {
                         Error::from(ErrorKind::MetadataParseError(
@@ -1242,15 +1286,16 @@ impl RegistryClient {
                             url.to_string(),
                             Box::new(err),
                         ))
-                    })
+                    })?;
+                if let Some((entry, policy)) = shared_entry.as_ref().zip(policy)
+                    && let Ok(data) = DataWithCachePolicy::serialize(&policy, &bytes)
+                    && fs_err::tokio::create_dir_all(entry.dir()).await.is_ok()
+                    && let Err(err) = write_atomic(entry.path(), data).await
+                {
+                    debug!("Unable to store verified sidecar for {filename}: {err}");
+                }
+                Ok::<_, Error>(metadata)
             };
-            let req = self
-                .uncached_client(&url)
-                .get(url.clone())
-                .build()
-                .map_err(|err| {
-                    ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
-                })?;
             Ok(self
                 .cached_client()
                 .get_serde_with_retry(req, &cache_entry, cache_control, response_callback)
@@ -2066,6 +2111,7 @@ mod tests {
     use insta::{assert_debug_snapshot, assert_snapshot};
     use tokio::sync::Semaphore;
     use uv_auth::AuthPolicy;
+    use uv_distribution_filename::WheelFilename;
     use uv_normalize::PackageName;
     use uv_pypi_types::{HashDigest, HashDigests, PypiSimpleDetail};
     use uv_redacted::SafeUrl;
@@ -2079,11 +2125,14 @@ mod tests {
     use uv_cache::Cache;
     use uv_distribution_types::{
         CanonicalFileLocation, FileLocation, Index, IndexCapabilities, IndexFormat, IndexLocations,
-        IndexMetadataRef, IndexName, IndexUrl, ProxyIndex, ToUrlError, VariantsJsonFilename,
+        IndexMetadataRef, IndexName, IndexUrl, ProxyIndex, RegistryBuiltWheel, ToUrlError,
+        VariantsJsonFilename, VerbatimFile,
     };
     use uv_small_str::SmallString;
     use wiremock::matchers::{basic_auth, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::RegistryWheelRequest;
 
     type Error = Box<dyn std::error::Error>;
 
@@ -2179,6 +2228,71 @@ mod tests {
         ResponseTemplate::new(200)
             .set_body_raw(body.into(), "application/vnd.pypi.simple.v1+json")
             .insert_header("cache-control", "max-age=3600")
+    }
+
+    #[tokio::test]
+    async fn different_wheels_can_share_verified_metadata() -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        let cache = Cache::temp()?;
+        let client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache).build()?;
+        let base = SmallString::from(format!("{}/", server.uri()));
+        let index = IndexUrl::from_str(&format!("{}simple/", base))?;
+        let linux_filename = "example-1.0-cp312-cp312-manylinux_2_28_x86_64.whl";
+        let windows_filename = "example-1.0-cp312-cp312-win_amd64.whl";
+        let digest = "d7e80efb1f8ac03853ceeae46ac39510a7e8f53d885a576d41f37f9ac878bb70";
+        let listing: PypiSimpleDetail = serde_json::from_value(serde_json::json!({
+            "files": [
+                {"filename": linux_filename, "url": linux_filename, "hashes": {}, "core-metadata": {"sha256": digest}},
+                {"filename": windows_filename, "url": windows_filename, "hashes": {}, "core-metadata": {"sha256": digest}}
+            ]
+        }))?;
+        let [linux, windows] = listing
+            .files
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("expected two wheels"))?;
+        let linux = RegistryBuiltWheel {
+            filename: WheelFilename::from_str(linux_filename)?,
+            file: Box::new(VerbatimFile::try_from_pypi(linux, &base)?.assume_canonical()),
+            index: index.clone(),
+            size_is_authoritative: false,
+        };
+        let windows = RegistryBuiltWheel {
+            filename: WheelFilename::from_str(windows_filename)?,
+            file: Box::new(VerbatimFile::try_from_pypi(windows, &base)?.assume_canonical()),
+            index,
+            size_is_authoritative: false,
+        };
+
+        Mock::given(method("GET"))
+            .and(path(format!("/{linux_filename}.metadata")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("cache-control", "public, max-age=3600")
+                    .set_body_string("Metadata-Version: 2.1\nName: example\nVersion: 1.0\n\n"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let capabilities = IndexCapabilities::default();
+        let first = client
+            .wheel_metadata_registry(
+                &linux,
+                RegistryWheelRequest::for_wheel(&linux, &client.indexes)?,
+                &capabilities,
+            )
+            .await?;
+        let second = client
+            .wheel_metadata_registry(
+                &windows,
+                RegistryWheelRequest::for_wheel(&windows, &client.indexes)?,
+                &capabilities,
+            )
+            .await?;
+
+        assert_eq!(first.name, second.name);
+        assert_eq!(first.version, second.version);
+        server.verify().await;
+        Ok(())
     }
 
     #[tokio::test]

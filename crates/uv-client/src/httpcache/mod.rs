@@ -278,6 +278,14 @@ impl CachePolicy {
 }
 
 impl ArchivedCachePolicy {
+    /// Check freshness for a payload whose identity is established by a verified digest.
+    pub(crate) fn allows_verified_reuse(&self, request: &reqwest::Request) -> bool {
+        self.is_storable()
+            && self.vary.matches(request.headers())
+            && !self.response.headers.cc.no_cache()
+            && self.is_fresh(SystemTime::now(), request)
+    }
+
     /// Returns whether this cached response matches a request that permits stale data.
     ///
     /// This applies only the conditions from [`Self::before_request`] that produce
