@@ -27,7 +27,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        run: rustup toolchain install --profile minimal --component clippy
+        run: |
+          rustup toolchain install --profile minimal
+          rustup component add clippy
 
       - name: Run uv-client tests
         run: cargo test --locked --profile no-debug -p uv-client --lib --test it
