@@ -1,0 +1,38 @@
+name: uv-client on standard runners
+
+on:
+  push:
+    branches: [ci/uv-9-standard-runners-20261130]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+
+jobs:
+  uv-client:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2022]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Pin the checkout to the PR commit under review.
+          ref: e55e650aa877aa9b5ac82d7606ffe0942c62f7ff
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal --component clippy
+
+      - name: Run uv-client tests
+        run: cargo test --locked --profile no-debug -p uv-client --lib --test it
+
+      - name: Run uv-client Clippy
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo clippy --locked --profile no-debug -p uv-client --all-targets --all-features --no-deps
