@@ -14,6 +14,7 @@ use reqwest::{Proxy, Response};
 use rustc_hash::FxHashMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{Instrument, Span, debug, info_span, instrument, trace, warn};
 
@@ -45,7 +46,7 @@ use uv_warnings::warn_user_once;
 
 use self::registry_wheel_request::RegistryWheelRequest;
 use crate::base_client::{BaseClientBuilder, ClientBuildError, ExtraMiddleware, RedirectPolicy};
-use crate::cached_client::CacheControl;
+use crate::cached_client::{CacheControl, DataWithCachePolicy, ParsedResponse};
 use crate::flat_index::FlatIndexEntry;
 use crate::html::SimpleDetailHTML;
 use crate::remote_metadata::wheel_metadata_from_remote_zip;
@@ -700,8 +701,9 @@ impl RegistryClient {
             .map_err(|err| {
                 ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
             })?;
-        let parse_simple_response = |response: Response, _: &mut RetryState| {
-            async {
+        let parse_simple_response =
+            |response: Response, _: &mut RetryState, previous: Option<DataWithCachePolicy>| {
+                async {
                 // Use the response URL, rather than the request URL, as the base for relative URLs.
                 // This ensures that we handle redirects and other URL transformations correctly.
                 let url = SafeUrl::from_url(response.url().clone());
@@ -732,18 +734,41 @@ impl RegistryClient {
                             )
                         })?;
 
+                        // Record a digest on revalidation so a first fetch pays no hashing cost.
+                        let fingerprint = if let Some(cached) = previous {
+                            // Relative file URLs are resolved against the response URL.
+                            let mut hasher = Sha256::new();
+                            hasher.update(url.as_str().as_bytes());
+                            hasher.update(b"\0");
+                            hasher.update(&bytes);
+                            let fingerprint: [u8; 32] = hasher.finalize().into();
+                            if rkyv::access::<ArchivedSimpleDetailMetadata, rkyv::rancor::Error>(
+                                cached.data(),
+                            )
+                            .is_ok_and(|metadata| metadata.response_fingerprint.as_ref() == Some(&fingerprint))
+                            {
+                                trace!("Reusing identical Simple API response for {package_name}");
+                                return Ok(ParsedResponse::Unchanged(cached));
+                            }
+                            Some(fingerprint)
+                        } else {
+                            None
+                        };
+
                         self.parse_simple_body(bytes.len(), move || {
                             let data: PypiSimpleDetail = serde_json::from_slice(bytes.as_ref())
                                 .map_err(|err| Error::from_json_err(err, url.clone()))?;
-                            let unarchived = SimpleDetailMetadata::from_pypi_files(
+                            let mut unarchived = SimpleDetailMetadata::from_pypi_files(
                                 data.files,
                                 &package_name,
                                 data.project_status,
                                 &url,
                             );
+                            unarchived.response_fingerprint = fingerprint;
                             OwnedArchive::from_unarchived(&unarchived)
                         })
                         .await
+                        .map(ParsedResponse::New)
                     }
                     MediaType::PypiV1Html | MediaType::TextHtml => {
                         let text = response.text().await.map_err(|err| {
@@ -759,18 +784,20 @@ impl RegistryClient {
                             OwnedArchive::from_unarchived(&unarchived)
                         })
                         .await
+                        .map(ParsedResponse::New)
                     }
                 }
             }
             .boxed_local()
             .instrument(info_span!("parse_simple_api", package = %package_name))
-        };
+            };
         let simple = self
             .cached_client()
-            .get_cacheable_with_retry(
+            .get_cacheable_with_revalidation(
                 simple_request,
                 cache_entry,
                 cache_control,
+                true,
                 parse_simple_response,
             )
             .await?;
@@ -1855,6 +1882,8 @@ pub struct SimpleDetailMetadata {
     /// One rejected wheel name, for diagnostics if resolution fails.
     #[rkyv(with = rkyv::with::Niche)]
     mismatched_wheel_name: Option<Box<PackageName>>,
+    /// Identity of the JSON body and its effective URL for HTTP revalidation.
+    response_fingerprint: Option<[u8; 32]>,
 }
 
 #[derive(Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
@@ -1949,6 +1978,7 @@ impl SimpleDetailMetadata {
                 .collect(),
             project_status,
             mismatched_wheel_name,
+            response_fingerprint: None,
         }
     }
 
@@ -2073,10 +2103,11 @@ mod tests {
     use uv_torch::{TorchBackend, TorchStrategy};
 
     use crate::{
-        BaseClientBuilder, Connectivity, OwnedArchive, RegistryClient, RegistryClientBuilder,
-        SimpleDetailMetadata, SimpleDetailMetadatum, html::SimpleDetailHTML,
+        BaseClientBuilder, CacheControl, Connectivity, DataWithCachePolicy, OwnedArchive,
+        RegistryClient, RegistryClientBuilder, SimpleDetailMetadata, SimpleDetailMetadatum,
+        html::SimpleDetailHTML,
     };
-    use uv_cache::Cache;
+    use uv_cache::{Cache, CacheEntry};
     use uv_distribution_types::{
         CanonicalFileLocation, FileLocation, Index, IndexCapabilities, IndexFormat, IndexLocations,
         IndexMetadataRef, IndexName, IndexUrl, ProxyIndex, ToUrlError, VariantsJsonFilename,
@@ -2179,6 +2210,44 @@ mod tests {
         ResponseTemplate::new(200)
             .set_body_raw(body.into(), "application/vnd.pypi.simple.v1+json")
             .insert_header("cache-control", "max-age=3600")
+    }
+
+    #[tokio::test]
+    async fn identical_simple_json_keeps_the_cached_payload() -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        let directory = tempfile::tempdir()?;
+        let entry = CacheEntry::new(directory.path(), "example.rkyv");
+        let client =
+            RegistryClientBuilder::new(BaseClientBuilder::default(), Cache::temp()?).build()?;
+        let url = SafeUrl::parse(&format!("{}/simple/example/", server.uri()))?;
+        let package = PackageName::from_str("example")?;
+        let body = r#"{"files":[{"filename":"example-1.0-py3-none-any.whl","url":"example-1.0-py3-none-any.whl","hashes":{}}]}"#;
+        Mock::given(method("GET"))
+            .and(path("/simple/example/"))
+            .respond_with(simple_response(body))
+            .expect(3)
+            .mount(&server)
+            .await;
+        client
+            .fetch_remote_simple_detail(&package, &url, &entry, CacheControl::None)
+            .await?;
+        client
+            .fetch_remote_simple_detail(&package, &url, &entry, CacheControl::MustRevalidate)
+            .await?;
+        let initial = fs_err::read(&entry)?;
+        let payload = DataWithCachePolicy::from_reader(initial.as_slice())?.into_data();
+
+        let refreshed = client
+            .fetch_remote_simple_detail(&package, &url, &entry, CacheControl::MustRevalidate)
+            .await?;
+
+        assert_eq!(refreshed.iter().count(), 1);
+        let cached = fs_err::read(&entry)?;
+        // The entry ID changes when the payload is written again.
+        let prefix = payload.len().next_multiple_of(16) + 16;
+        assert_eq!(cached[..prefix], initial[..prefix]);
+        server.verify().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -2942,6 +3011,7 @@ mod tests {
                 },
             ],
             mismatched_wheel_name: None,
+            response_fingerprint: None,
         }
         "#);
     }
@@ -3017,6 +3087,7 @@ mod tests {
                 },
             ],
             mismatched_wheel_name: None,
+            response_fingerprint: None,
         }
         "#);
     }
