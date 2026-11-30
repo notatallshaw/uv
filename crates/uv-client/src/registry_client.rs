@@ -10,7 +10,7 @@ use async_http_range_reader::AsyncHttpRangeReader;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use http::{HeaderMap, StatusCode};
 use itertools::Either;
-use reqwest::{Proxy, Response};
+use reqwest::{Proxy, Request, Response};
 use rustc_hash::FxHashMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,7 @@ use crate::base_client::{BaseClientBuilder, ClientBuildError, ExtraMiddleware, R
 use crate::cached_client::{CacheControl, DataWithCachePolicy};
 use crate::flat_index::FlatIndexEntry;
 use crate::html::SimpleDetailHTML;
-use crate::httpcache::CachePolicyBuilder;
+use crate::httpcache::{CachePolicy, CachePolicyBuilder};
 use crate::remote_metadata::wheel_metadata_from_remote_zip;
 use crate::rkyvutil::OwnedArchive;
 use crate::{
@@ -1223,33 +1223,27 @@ impl RegistryClient {
             let shared_entry = if matches!(cache_control, CacheControl::None)
                 && !self.cache.must_revalidate_package(&filename.name)
             {
-                hashes.iter().find_map(|hash| {
-                    if let HashDigest::Sha256(digest) = hash {
-                        Some(
-                            cache_entry.with_file(format!("metadata-{}.response", digest.as_str())),
-                        )
-                    } else {
-                        None
-                    }
-                })
+                hashes
+                    .iter()
+                    .find(|hash| matches!(hash, HashDigest::Sha256(_)))
+                    .map(|hash| {
+                        cache_entry.with_file(format!("metadata-{}.response", hash.digest()))
+                    })
             } else {
                 None
             };
 
-            let req = self
+            let request = self
                 .uncached_client(&url)
                 .get(url.clone())
                 .build()
                 .map_err(|err| {
                     ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
                 })?;
-            if let Some(shared) = &shared_entry
+            // Prefer the normal wheel cache when this wheel already has an entry.
+            if let Some(entry) = &shared_entry
                 && !cache_entry.path().is_file()
-                && let Ok(data) = fs_err::tokio::read(shared.path()).await
-                && let Ok(cached) = DataWithCachePolicy::from_reader(data.as_slice())
-                && let Some(bytes) = cached.verified_body(&req)
-                && verify_metadata_hashes(&url, bytes, hashes).is_ok()
-                && let Ok(metadata) = ResolutionMetadata::parse_metadata(bytes)
+                && let Some(metadata) = read_shared_sidecar(entry, &request, &url, hashes).await
             {
                 trace!("Reusing verified metadata for {filename}");
                 return Ok(metadata);
@@ -1262,7 +1256,11 @@ impl RegistryClient {
                 lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
             };
 
-            let original_request = shared_entry.as_ref().and_then(|_| req.try_clone());
+            let original_request = if shared_entry.is_some() {
+                request.try_clone()
+            } else {
+                None
+            };
             let response_callback = async |response: Response, _: &mut RetryState| {
                 let policy = original_request.as_ref().and_then(|request| {
                     let policy = CachePolicyBuilder::new(request).build(&response);
@@ -1287,10 +1285,8 @@ impl RegistryClient {
                             Box::new(err),
                         ))
                     })?;
-                if let Some((entry, policy)) = shared_entry.as_ref().zip(policy)
-                    && let Ok(data) = DataWithCachePolicy::serialize(&policy, &bytes)
-                    && fs_err::tokio::create_dir_all(entry.dir()).await.is_ok()
-                    && let Err(err) = write_atomic(entry.path(), data).await
+                if let (Some(entry), Some(policy)) = (&shared_entry, policy)
+                    && let Err(err) = write_shared_sidecar(entry, &policy, &bytes).await
                 {
                     debug!("Unable to store verified sidecar for {filename}: {err}");
                 }
@@ -1298,7 +1294,7 @@ impl RegistryClient {
             };
             Ok(self
                 .cached_client()
-                .get_serde_with_retry(req, &cache_entry, cache_control, response_callback)
+                .get_serde_with_retry(request, &cache_entry, cache_control, response_callback)
                 .await?)
         } else {
             // Without PEP 658, read the metadata from the wheel using HTTP range requests.
@@ -1610,6 +1606,36 @@ impl FlatIndexCache {
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone()
     }
+}
+
+/// Return cached metadata only after checking freshness and all advertised hashes.
+async fn read_shared_sidecar(
+    entry: &CacheEntry,
+    request: &Request,
+    url: &SafeUrl,
+    hashes: &HashDigests,
+) -> Option<ResolutionMetadata> {
+    let data = fs_err::tokio::read(entry.path()).await.ok()?;
+    let response = DataWithCachePolicy::from_reader(data.as_slice()).ok()?;
+    let body = response.verified_body(request)?;
+
+    verify_metadata_hashes(url, body, hashes).ok()?;
+    ResolutionMetadata::parse_metadata(body).ok()
+}
+
+async fn write_shared_sidecar(
+    entry: &CacheEntry,
+    policy: &CachePolicy,
+    body: &[u8],
+) -> Result<(), Error> {
+    let encoded = DataWithCachePolicy::serialize(policy, body)?;
+    fs_err::tokio::create_dir_all(entry.dir())
+        .await
+        .map_err(ErrorKind::CacheWrite)?;
+    write_atomic(entry.path(), encoded)
+        .await
+        .map_err(ErrorKind::CacheWrite)?;
+    Ok(())
 }
 
 /// Verify all hashes advertised for a metadata file.
@@ -2242,8 +2268,18 @@ mod tests {
         let digest = "d7e80efb1f8ac03853ceeae46ac39510a7e8f53d885a576d41f37f9ac878bb70";
         let listing: PypiSimpleDetail = serde_json::from_value(serde_json::json!({
             "files": [
-                {"filename": linux_filename, "url": linux_filename, "hashes": {}, "core-metadata": {"sha256": digest}},
-                {"filename": windows_filename, "url": windows_filename, "hashes": {}, "core-metadata": {"sha256": digest}}
+                {
+                    "filename": linux_filename,
+                    "url": linux_filename,
+                    "hashes": {},
+                    "core-metadata": {"sha256": digest},
+                },
+                {
+                    "filename": windows_filename,
+                    "url": windows_filename,
+                    "hashes": {},
+                    "core-metadata": {"sha256": digest},
+                },
             ]
         }))?;
         let [linux, windows] = listing
